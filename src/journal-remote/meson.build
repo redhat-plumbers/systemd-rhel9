@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
 systemd_journal_upload_sources = files(
+        'journal-header-util.h',
+        'journal-header-util.c',
         'journal-upload.h',
         'journal-upload.c',
         'journal-upload-journal.c',
@@ -73,6 +75,11 @@ if conf.get('ENABLE_REMOTE') == 1 and conf.get('HAVE_MICROHTTPD') == 1
 endif
 
 ############################################################
+
+tests += [
+        [files('test-journal-header-util.c',
+               'journal-header-util.c')],
+]
 
 fuzzers += [
         [files('fuzz-journal-remote.c'),
