@@ -32,6 +32,7 @@
 #include "parse-util.h"
 #include "pretty-print.h"
 #include "process-util.h"
+#include "selinux-util.h"
 #include "sort-util.h"
 #include "terminal-util.h"
 #include "user-util.h"
@@ -280,7 +281,7 @@ static int merge_hierarchy(
                 const char *meta_path,
                 const char *overlay_path) {
 
-        _cleanup_free_ char *resolved_hierarchy = NULL, *f = NULL, *buf = NULL;
+        _cleanup_free_ char *resolved_hierarchy = NULL, *f = NULL, *buf = NULL, *label_path = NULL;
         _cleanup_strv_free_ char **layers = NULL;
         struct stat st;
         int r;
@@ -288,6 +289,8 @@ static int merge_hierarchy(
         assert(hierarchy);
         assert(meta_path);
         assert(overlay_path);
+
+        mac_selinux_init();
 
         /* Resolve the path of the host's version of the hierarchy, i.e. what we want to use as lowest layer
          * in the overlayfs stack. */
@@ -306,9 +309,28 @@ static int merge_hierarchy(
                 }
         }
 
+        f = path_join(meta_path, ".systemd-sysext");
+        if (!f)
+                return log_oom();
+
+        r = mkdir_p(f, 0755);
+        if (r < 0)
+                return log_error_errno(r, "Failed to make directory '%s': %m", f);
+
+        /* The meta path is the top layer of the overlayfs stack, hence its root directory becomes the root
+         * directory of the merged hierarchy. Label it like the hierarchy, not like the tmpfs it is on. */
+        r = mac_selinux_fix_full(AT_FDCWD, meta_path, hierarchy, /* flags= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to fix SELinux label for '%s': %m", meta_path);
+
+        r = mac_selinux_fix_full(AT_FDCWD, f, hierarchy, /* flags= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to fix SELinux label for '%s': %m", f);
+
         /* Let's generate a metadata file that lists all extensions we took into account for this
          * hierarchy. We include this in the final fs, to make things nicely discoverable and
          * recognizable. */
+        free(f);
         f = path_join(meta_path, ".systemd-sysext/extensions");
         if (!f)
                 return log_oom();
@@ -320,6 +342,14 @@ static int merge_hierarchy(
         r = write_string_file(f, buf, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_MKDIR_0755);
         if (r < 0)
                 return log_error_errno(r, "Failed to write extension meta file '%s': %m", f);
+
+        label_path = path_join(hierarchy, ".systemd-sysext/extensions");
+        if (!label_path)
+                return log_oom();
+
+        r = mac_selinux_fix_full(AT_FDCWD, f, label_path, /* flags= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to fix SELinux label for '%s': %m", f);
 
         /* Put the meta path (i.e. our synthesized stuff) at the top of the layer stack */
         layers = strv_new(meta_path);
@@ -389,6 +419,15 @@ static int merge_hierarchy(
         r = write_string_filef(f, WRITE_STRING_FILE_CREATE, "%u:%u", major(st.st_dev), minor(st.st_dev));
         if (r < 0)
                 return log_error_errno(r, "Failed to write '%s': %m", f);
+
+        free(label_path);
+        label_path = path_join(hierarchy, ".systemd-sysext/dev");
+        if (!label_path)
+                return log_oom();
+
+        r = mac_selinux_fix_full(AT_FDCWD, f, label_path, /* flags= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to fix SELinux label for '%s': %m", f);
 
         /* Make sure the top-level dir has an mtime marking the point we established the merge */
         if (utimensat(AT_FDCWD, meta_path, NULL, AT_SYMLINK_NOFOLLOW) < 0)
