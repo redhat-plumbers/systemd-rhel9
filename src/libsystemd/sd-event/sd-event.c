@@ -3607,9 +3607,12 @@ static int process_inotify(sd_event *e) {
         return done;
 }
 
-static int mark_post_sources_pending(sd_event *e) {
+static int maybe_mark_post_sources_pending(EventSourceType t, sd_event *e) {
         sd_event_source *z;
         int r;
+
+        if (t == SOURCE_POST)
+                return 0;
 
         SET_FOREACH(z, e->post_sources) {
                 if (event_source_is_offline(z))
@@ -3656,12 +3659,10 @@ static int source_dispatch(sd_event_source *s) {
                         return r;
         }
 
-        if (s->type != SOURCE_POST) {
-                /* If we execute a non-post source, let's mark all post sources as pending. */
-                r = mark_post_sources_pending(s->event);
-                if (r < 0)
-                        return r;
-        }
+        /* If we execute a non-post source, let's mark all post sources as pending. */
+        r = maybe_mark_post_sources_pending(s->type, s->event);
+        if (r < 0)
+                return r;
 
         if (s->enabled == SD_EVENT_ONESHOT) {
                 r = sd_event_source_set_enabled(s, SD_EVENT_OFF);
@@ -3757,13 +3758,11 @@ static int source_dispatch(sd_event_source *s) {
 
         s->dispatching = false;
 
-        if (saved_type != SOURCE_POST) {
-                /* More post sources might have been added while executing the callback, let's make sure
-                 * those are marked pending as well. */
-                r = mark_post_sources_pending(saved_event);
-                if (r < 0)
-                        return r;
-        }
+        /* More post sources might have been added while executing the callback, let's make sure
+         * those are marked pending as well. */
+        r = maybe_mark_post_sources_pending(saved_type, saved_event);
+        if (r < 0)
+                return r;
 
         if (r < 0) {
                 log_debug_errno(r, "Event source %s (type %s) returned error, %s: %m",
