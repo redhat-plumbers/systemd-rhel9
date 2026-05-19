@@ -15,6 +15,7 @@
 
 #include "alloc-util.h"
 #include "bus-dump.h"
+#include "bus-internal.h"
 #include "bus-label.h"
 #include "bus-message.h"
 #include "bus-util.h"
@@ -107,6 +108,63 @@ static void test_bus_label_escape(void) {
         test_bus_label_escape_one(":1", "_3a1");
 }
 
+static void test_bus_nested_variant_depth_limit(void) {
+        /* Craft a raw D-Bus message with an unknown header field whose value is a variant
+         * containing a variant containing a variant... nested beyond BUS_CONTAINER_DEPTH.
+         * Without the depth limit in message_skip_fields(), this causes unbounded recursion
+         * and stack overflow. With the fix, it should be rejected with -EBADMSG. */
+
+        _cleanup_(sd_bus_unrefp) sd_bus *bus = NULL;
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL;
+        _cleanup_free_ void *buf = NULL;
+        const unsigned depth = BUS_CONTAINER_DEPTH + 1; /* one past the limit */
+        size_t fields_size, padded_fields, total;
+        struct bus_header *h;
+        uint8_t *p;
+        unsigned i;
+
+        /* Each nesting level in the fields area is: 1 byte sig_len + 1 byte 'v' + 1 byte NUL = 3 bytes.
+         * The innermost level has sig_len=1, 'u', NUL, then 4 bytes for the uint32 value.
+         * The field header is: 1 byte field_code + 1 byte sig_len + 1 byte 'v' + 1 byte NUL = 4 bytes. */
+        fields_size = 4 + (depth * 3) + 4; /* field header + nested variant sigs + uint32 */
+        padded_fields = ALIGN8(fields_size);
+        total = sizeof(struct bus_header) + padded_fields;
+
+        assert_se(buf = malloc0(total));
+
+        h = buf;
+        *h = (struct bus_header) {
+                .endian = BUS_NATIVE_ENDIAN,
+                .type = SD_BUS_MESSAGE_METHOD_CALL,
+                .version = 1,
+                .serial = 1,
+                .fields_size = (uint32_t) fields_size,
+        };
+
+        p = (uint8_t *) buf + sizeof(struct bus_header);
+
+        /* Unknown field code (triggers default: in message_parse_fields) */
+        *p++ = 0xFF;
+        /* Field signature: variant */
+        *p++ = 1;    /* sig length */
+        *p++ = 'v';
+        *p++ = '\0';
+
+        /* Nested variant signatures: each level declares its content is another variant */
+        for (i = 0; i < depth; i++) {
+                *p++ = 1;    /* sig length */
+                *p++ = 'v';
+                *p++ = '\0';
+        }
+
+        /* Innermost value: a uint32 */
+        memset(p, 0, 4);
+
+        assert_se(sd_bus_new(&bus) >= 0);
+
+        assert_se(bus_message_from_malloc(bus, buf, total, NULL, 0, NULL, &m) == -EBADMSG);
+}
+
 int main(int argc, char *argv[]) {
         _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL, *copy = NULL;
         _cleanup_free_ char *h = NULL, *first = NULL, *second = NULL, *third = NULL;
@@ -124,6 +182,8 @@ int main(int argc, char *argv[]) {
         char *s;
 
         test_setup_logging(LOG_INFO);
+
+        test_bus_nested_variant_depth_limit();
 
         r = sd_bus_default_user(&bus);
         if (r < 0)
