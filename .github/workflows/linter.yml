@@ -29,7 +29,7 @@ jobs:
           fetch-depth: 0
 
       - name: Lint Code Base
-        uses: github/super-linter/slim@4ce20838b8ab83717e78138c5b3a1407148e0918
+        uses: github/super-linter/slim@ecccb5e80af583b5e3d19585e7aba30a221dfbeb
         env:
           DEFAULT_BRANCH: main
           MULTI_STATUS: false
