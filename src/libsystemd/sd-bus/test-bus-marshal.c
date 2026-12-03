@@ -165,6 +165,163 @@ static void test_bus_nested_variant_depth_limit(void) {
         assert_se(bus_message_from_malloc(bus, buf, total, NULL, 0, NULL, &m) == -EBADMSG);
 }
 
+static int parse_message_with_unknown_field(const void *field, size_t field_size, sd_bus_message **ret) {
+        _cleanup_(sd_bus_unrefp) sd_bus *bus = NULL;
+        _cleanup_free_ void *buf = NULL;
+        struct bus_header *h;
+        size_t path_offset, member_offset, fields_size, total;
+        uint8_t *f;
+        uint32_t v;
+        int r;
+
+        /* Header fields area: the passed unknown field, followed by a PATH field with value "/" and a
+         * MEMBER field with value "Foo". Each field is a (yv) struct, hence starts at an 8-byte boundary. */
+        path_offset = ALIGN8(field_size);
+        member_offset = path_offset + 16;
+        fields_size = member_offset + 12;
+        total = sizeof(struct bus_header) + ALIGN8(fields_size);
+
+        assert_se(buf = malloc0(total));
+
+        h = buf;
+        *h = (struct bus_header) {
+                .endian = BUS_NATIVE_ENDIAN,
+                .type = SD_BUS_MESSAGE_METHOD_CALL,
+                .version = 1,
+                .serial = 1,
+                .fields_size = (uint32_t) fields_size,
+        };
+
+        f = (uint8_t *) buf + sizeof(struct bus_header);
+
+        memcpy(f, field, field_size);
+
+        memcpy(f + path_offset, (const uint8_t[]) { 1, 1, 'o', '\0' }, 4);
+        v = 1;
+        memcpy(f + path_offset + 4, &v, sizeof(v));
+        memcpy(f + path_offset + 8, "/", 2);
+
+        memcpy(f + member_offset, (const uint8_t[]) { 3, 1, 's', '\0' }, 4);
+        v = 3;
+        memcpy(f + member_offset + 4, &v, sizeof(v));
+        memcpy(f + member_offset + 8, "Foo", 4);
+
+        r = sd_bus_new(&bus);
+        if (r < 0)
+                return r;
+
+        r = bus_message_from_malloc(bus, buf, total, NULL, 0, NULL, ret);
+        if (r < 0)
+                return r;
+
+        /* bus_message_from_malloc() takes ownership of buf only on success */
+        TAKE_PTR(buf);
+        return 0;
+}
+
+static void test_bus_unknown_field_array_skip(void) {
+        _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL;
+        uint8_t field[56] = {};
+        uint32_t v;
+        size_t i;
+
+        /* An unknown header field containing an array with multiple elements must be skipped as a
+         * whole, so that the fields following it are parsed correctly. */
+
+        /* Array of a trivial type, offsets relative to the start of the field:
+         *  0: code 0xFE, signature "au"
+         *  8: array length
+         * 12: three uint32 elements
+         * 24: end */
+        memcpy(field, (const uint8_t[]) { 0xFE, 2, 'a', 'u', '\0' }, 5);
+        v = 12;
+        memcpy(field + 8, &v, sizeof(v));
+        for (i = 0; i < 3; i++) {
+                v = 0xdeadbeef;
+                memcpy(field + 12 + i * 4, &v, sizeof(v));
+        }
+
+        assert_se(parse_message_with_unknown_field(field, 24, &m) >= 0);
+        assert_se(streq(sd_bus_message_get_path(m), "/"));
+        assert_se(streq(sd_bus_message_get_member(m), "Foo"));
+        m = sd_bus_message_unref(m);
+
+        /* An array length that is not a multiple of the element size must be refused. Clear the
+         * elements, so that the padding check after the array cannot refuse the message first
+         * and only the size check can. */
+        memzero(field + 12, 12);
+        v = 10;
+        memcpy(field + 8, &v, sizeof(v));
+        assert_se(parse_message_with_unknown_field(field, 24, &m) == -EBADMSG);
+
+        /* The same for unix fds, which are of fixed size too */
+        field[3] = 'h';
+        assert_se(parse_message_with_unknown_field(field, 24, &m) == -EBADMSG);
+
+        /* An array length that points beyond the end of the header fields must be refused */
+        field[3] = 'u';
+        v = 256;
+        memcpy(field + 8, &v, sizeof(v));
+        assert_se(parse_message_with_unknown_field(field, 24, &m) == -EBADMSG);
+
+        /* Array of a non-trivial type, offsets relative to the start of the field:
+         *  0: code 0xFE, signature "as"
+         *  8: array length
+         * 12: string "a" (length 1, chars + NUL, padding)
+         * 20: string "bc" (length 2, chars + NUL)
+         * 27: end */
+        zero(field);
+        memcpy(field, (const uint8_t[]) { 0xFE, 2, 'a', 's', '\0' }, 5);
+        v = 15;
+        memcpy(field + 8, &v, sizeof(v));
+        v = 1;
+        memcpy(field + 12, &v, sizeof(v));
+        memcpy(field + 16, "a", 2);
+        v = 2;
+        memcpy(field + 20, &v, sizeof(v));
+        memcpy(field + 24, "bc", 3);
+
+        assert_se(parse_message_with_unknown_field(field, 27, &m) >= 0);
+        assert_se(streq(sd_bus_message_get_path(m), "/"));
+        assert_se(streq(sd_bus_message_get_member(m), "Foo"));
+        m = sd_bus_message_unref(m);
+
+        /* An array of dict entries, offsets relative to the start of the field:
+         *  0: code 0xFE, signature "a{sv}"
+         *  8: array length
+         * 12: padding to the 8-byte dict entry alignment
+         * 16: first entry: key "a", variant signature "y", byte
+         * 26: padding to the 8-byte dict entry alignment
+         * 32: second entry: key "bc", variant signature "s", padding, string "x"
+         * 50: end */
+        zero(field);
+        memcpy(field, (const uint8_t[]) { 0xFE, 5, 'a', '{', 's', 'v', '}', '\0' }, 8);
+        v = 50 - 16;
+        memcpy(field + 8, &v, sizeof(v));
+
+        v = 1;
+        memcpy(field + 16, &v, sizeof(v));
+        memcpy(field + 20, "a", 2);
+        memcpy(field + 22, (const uint8_t[]) { 1, 'y', '\0', 0x42 }, 4);
+
+        v = 2;
+        memcpy(field + 32, &v, sizeof(v));
+        memcpy(field + 36, "bc", 3);
+        memcpy(field + 39, (const uint8_t[]) { 1, 's', '\0' }, 3);
+        v = 1;
+        memcpy(field + 44, &v, sizeof(v));
+        memcpy(field + 48, "x", 2);
+
+        assert_se(parse_message_with_unknown_field(field, 50, &m) >= 0);
+        assert_se(streq(sd_bus_message_get_path(m), "/"));
+        assert_se(streq(sd_bus_message_get_member(m), "Foo"));
+        m = sd_bus_message_unref(m);
+
+        /* Test bad dict entry padding */
+        field[12] = 1;
+        assert_se(parse_message_with_unknown_field(field, 50, &m) == -EBADMSG);
+}
+
 int main(int argc, char *argv[]) {
         _cleanup_(sd_bus_message_unrefp) sd_bus_message *m = NULL, *copy = NULL;
         int r, boolean;
@@ -185,6 +342,7 @@ int main(int argc, char *argv[]) {
         test_setup_logging(LOG_INFO);
 
         test_bus_nested_variant_depth_limit();
+        test_bus_unknown_field_array_skip();
 
         r = sd_bus_default_user(&bus);
         if (r < 0)
