@@ -140,6 +140,7 @@ struct sd_event {
         bool need_process_child:1;
         bool watchdog:1;
         bool profile_delays:1;
+        bool ratelimit_expired:1;
 
         int exit_code;
 
@@ -793,7 +794,7 @@ static void event_source_time_prioq_reshuffle(sd_event_source *s) {
          * properly again. */
 
         if (s->ratelimited)
-                d = &s->event->monotonic;
+                d = &s->event->boottime;
         else if (EVENT_SOURCE_IS_TIME(s->type))
                 assert_se(d = event_get_clock_data(s->event, s->type));
         else
@@ -843,7 +844,7 @@ static void source_disconnect(sd_event_source *s) {
         case SOURCE_TIME_BOOTTIME_ALARM:
                 /* Only remove this event source from the time event source here if it is not ratelimited. If
                  * it is ratelimited, we'll remove it below, separately. Why? Because the clock used might
-                 * differ: ratelimiting always uses CLOCK_MONOTONIC, but timer events might use any clock */
+                 * differ: ratelimiting always uses CLOCK_BOOTTIME, but timer events might use any clock */
 
                 if (!s->ratelimited) {
                         struct clock_data *d;
@@ -956,7 +957,7 @@ static void source_disconnect(sd_event_source *s) {
                 prioq_remove(s->event->prepare, s, &s->prepare_index);
 
         if (s->ratelimited)
-                event_source_time_prioq_remove(s, &s->event->monotonic);
+                event_source_time_prioq_remove(s, &s->event->boottime);
 
         event = TAKE_PTR(s->event);
         LIST_REMOVE(sources, event->sources, s);
@@ -2945,32 +2946,32 @@ static int event_source_enter_ratelimited(sd_event_source *s) {
 
         assert(s);
 
-        /* When an event source becomes ratelimited, we place it in the CLOCK_MONOTONIC priority queue, with
+        /* When an event source becomes ratelimited, we place it in the CLOCK_BOOTTIME priority queue, with
          * the end of the rate limit time window, much as if it was a timer event source. */
 
         if (s->ratelimited)
                 return 0; /* Already ratelimited, this is a NOP hence */
 
-        /* Make sure we can install a CLOCK_MONOTONIC event further down. */
-        r = setup_clock_data(s->event, &s->event->monotonic, CLOCK_MONOTONIC);
+        /* Make sure we can install a CLOCK_BOOTTIME event further down. */
+        r = setup_clock_data(s->event, &s->event->boottime, CLOCK_BOOTTIME);
         if (r < 0)
                 return r;
 
         /* Timer event sources are already using the earliest/latest queues for the timer scheduling. Let's
          * first remove them from the prioq appropriate for their own clock, so that we can use the prioq
-         * fields of the event source then for adding it to the CLOCK_MONOTONIC prioq instead. */
+         * fields of the event source then for adding it to the CLOCK_BOOTTIME prioq instead. */
         if (EVENT_SOURCE_IS_TIME(s->type))
                 event_source_time_prioq_remove(s, event_get_clock_data(s->event, s->type));
 
-        /* Now, let's add the event source to the monotonic clock instead */
-        r = event_source_time_prioq_put(s, &s->event->monotonic);
+        /* Now, let's add the event source to the boottime clock instead */
+        r = event_source_time_prioq_put(s, &s->event->boottime);
         if (r < 0)
                 goto fail;
 
         /* And let's take the event source officially offline */
         r = event_source_offline(s, s->enabled, /* ratelimited= */ true);
         if (r < 0) {
-                event_source_time_prioq_remove(s, &s->event->monotonic);
+                event_source_time_prioq_remove(s, &s->event->boottime);
                 goto fail;
         }
 
@@ -2996,8 +2997,8 @@ static int event_source_leave_ratelimit(sd_event_source *s, bool run_callback) {
         if (!s->ratelimited)
                 return 0;
 
-        /* Let's take the event source out of the monotonic prioq first. */
-        event_source_time_prioq_remove(s, &s->event->monotonic);
+        /* Let's take the event source out of the boottime prioq first. */
+        event_source_time_prioq_remove(s, &s->event->boottime);
 
         /* Let's then add the event source to its native clock prioq again — if this is a timer event source */
         if (EVENT_SOURCE_IS_TIME(s->type)) {
@@ -3049,7 +3050,7 @@ static int event_source_leave_ratelimit(sd_event_source *s, bool run_callback) {
 fail:
         /* Do something somewhat reasonable when we cannot move an event sources out of ratelimited mode:
          * simply put it back in it, maybe we can then process it more successfully next iteration. */
-        assert_se(event_source_time_prioq_put(s, &s->event->monotonic) >= 0);
+        assert_se(event_source_time_prioq_put(s, &s->event->boottime) >= 0);
 
         return r;
 }
@@ -3606,6 +3607,25 @@ static int process_inotify(sd_event *e) {
         return done;
 }
 
+static int maybe_mark_post_sources_pending(EventSourceType t, sd_event *e) {
+        sd_event_source *z;
+        int r;
+
+        if (t == SOURCE_POST)
+                return 0;
+
+        SET_FOREACH(z, e->post_sources) {
+                if (event_source_is_offline(z))
+                        continue;
+
+                r = source_set_pending(z, true);
+                if (r < 0)
+                        return r;
+        }
+
+        return 0;
+}
+
 static int source_dispatch(sd_event_source *s) {
         EventSourceType saved_type;
         sd_event *saved_event;
@@ -3639,20 +3659,10 @@ static int source_dispatch(sd_event_source *s) {
                         return r;
         }
 
-        if (s->type != SOURCE_POST) {
-                sd_event_source *z;
-
-                /* If we execute a non-post source, let's mark all post sources as pending. */
-
-                SET_FOREACH(z, s->event->post_sources) {
-                        if (event_source_is_offline(z))
-                                continue;
-
-                        r = source_set_pending(z, true);
-                        if (r < 0)
-                                return r;
-                }
-        }
+        /* If we execute a non-post source, let's mark all post sources as pending. */
+        r = maybe_mark_post_sources_pending(s->type, s->event);
+        if (r < 0)
+                return r;
 
         if (s->enabled == SD_EVENT_ONESHOT) {
                 r = sd_event_source_set_enabled(s, SD_EVENT_OFF);
@@ -3762,6 +3772,12 @@ static int source_dispatch(sd_event_source *s) {
                 source_free(s);
         else if (r < 0)
                 assert_se(sd_event_source_set_enabled(s, SD_EVENT_OFF) >= 0);
+
+        /* More post sources might have been added while executing the callback, let's make sure
+         * those are marked pending as well. */
+        r = maybe_mark_post_sources_pending(saved_type, saved_event);
+        if (r < 0)
+                return r;
 
         return 1;
 }
@@ -3917,6 +3933,8 @@ _public_ int sd_event_prepare(sd_event *e) {
 
         /* Make sure that none of the preparation callbacks ends up freeing the event source under our feet */
         PROTECT_EVENT(e);
+
+        e->ratelimit_expired = false;
 
         if (e->exit_requested)
                 goto pending;
@@ -4194,6 +4212,8 @@ _public_ int sd_event_wait(sd_event *e, uint64_t timeout) {
         r = process_timer(e, e->timestamp.boottime, &e->boottime);
         if (r < 0)
                 goto finish;
+        else if (r == 1)
+                e->ratelimit_expired = true;
 
         r = process_timer(e, e->timestamp.realtime, &e->realtime_alarm);
         if (r < 0)
@@ -4206,16 +4226,22 @@ _public_ int sd_event_wait(sd_event *e, uint64_t timeout) {
         r = process_timer(e, e->timestamp.monotonic, &e->monotonic);
         if (r < 0)
                 goto finish;
-        else if (r == 1) {
-                /* Ratelimit expiry callback was called. Let's postpone processing pending sources and
-                 * put loop in the initial state in order to evaluate (in the next iteration) also sources
-                 * there were potentially re-enabled by the callback.
+
+        if (e->ratelimit_expired) {
+                /* Ratelimit expiry callback was called. Let's postpone processing pending sources in order
+                 * to evaluate (in the next iteration) also sources that were potentially re-enabled by the
+                 * callback. Report this as pending rather than returning 0, as the caller would block
+                 * otherwise. sd_event_dispatch() then returns right away.
                  *
-                 * Wondering why we treat only this invocation of process_timer() differently? Once event
-                 * source is ratelimited we essentially transform it into CLOCK_MONOTONIC timer hence
-                 * ratelimit expiry callback is never called for any other timer type. */
-                r = 0;
-                goto finish;
+                 * Wondering why we treat only the CLOCK_BOOTTIME invocation of process_timer() differently?
+                 * Once event source is ratelimited we essentially transform it into a CLOCK_BOOTTIME timer
+                 * hence ratelimit expiry callback is never called for any other timer type.
+                 *
+                 * Note that we don't short-circuit earlier because all timer prioqs must be fully processed
+                 * as their timerfds may have already been flushed by process_epoll(), so skipping them would
+                 * leave those sources unprocessed and the timerfds un-rearmed. */
+                e->state = SD_EVENT_PENDING;
+                return 1;
         }
 
         if (event_next_pending(e)) {
@@ -4240,6 +4266,12 @@ _public_ int sd_event_dispatch(sd_event *e) {
         assert_return(!event_pid_changed(e), -ECHILD);
         assert_return(e->state != SD_EVENT_FINISHED, -ESTALE);
         assert_return(e->state == SD_EVENT_PENDING, -EBUSY);
+
+        if (e->ratelimit_expired) {
+                /* A ratelimit expiry callback was called in this iteration, don't dispatch anything else. */
+                e->state = SD_EVENT_INITIAL;
+                return 1;
+        }
 
         if (e->exit_requested)
                 return dispatch_exit(e);

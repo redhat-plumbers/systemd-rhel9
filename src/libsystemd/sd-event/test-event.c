@@ -9,6 +9,7 @@
 #include "fd-util.h"
 #include "fileio.h"
 #include "fs-util.h"
+#include "io-util.h"
 #include "log.h"
 #include "macro.h"
 #include "missing_syscall.h"
@@ -842,6 +843,106 @@ TEST(inotify_issue_38265) {
                 log_debug("Running event loop cycle %u to process inotify events...", i);
                 ASSERT_OK(sd_event_run(e, USEC_PER_MSEC));
         }
+}
+
+static int defer_post_handler(sd_event_source *s, void *userdata) {
+        bool *dispatched_post = ASSERT_PTR(userdata);
+
+        *dispatched_post = true;
+
+        return 0;
+}
+
+static int defer_adds_post_handler(sd_event_source *s, void *userdata) {
+        sd_event *e = sd_event_source_get_event(s);
+
+        /* Add a post event source from within the defer handler */
+        ASSERT_OK(sd_event_add_post(e, NULL, defer_post_handler, userdata));
+
+        return 0;
+}
+
+TEST(defer_add_post) {
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        bool dispatched_post = false;
+
+        ASSERT_OK(sd_event_default(&e));
+
+        /* Add a oneshot defer event source that will add a post event source */
+        ASSERT_OK(sd_event_add_defer(e, NULL, defer_adds_post_handler, &dispatched_post));
+
+        /* Run one iteration - this should dispatch the defer handler */
+        ASSERT_OK_POSITIVE(sd_event_run(e, UINT64_MAX));
+
+        /* The post handler should have been added but not yet dispatched */
+        ASSERT_FALSE(dispatched_post);
+
+        /* Run another iteration - this should dispatch the post handler */
+        ASSERT_OK_POSITIVE(sd_event_run(e, 0));
+
+        /* Now the post handler should have been dispatched */
+        ASSERT_TRUE(dispatched_post);
+}
+
+static unsigned expire_drain_count = 0;
+static int expire_drain_callback(sd_event_source *s, void *userdata) {
+        expire_drain_count++;
+
+        /* Consume the readiness, so that leaving the ratelimit doesn't generate a new epoll event */
+        ASSERT_OK(flush_fd(sd_event_source_get_io_fd(s)));
+
+        return 0;
+}
+
+TEST(ratelimit_expire_with_pending) {
+        _cleanup_close_pair_ int p[2] = { -EBADF, -EBADF };
+        _cleanup_(sd_event_unrefp) sd_event *e = NULL;
+        _cleanup_(sd_event_source_unrefp) sd_event_source *io = NULL, *defer = NULL;
+        unsigned count = 0;
+        bool dispatched = false;
+
+        ASSERT_OK(sd_event_default(&e));
+        ASSERT_OK_ERRNO(pipe2(p, O_CLOEXEC|O_NONBLOCK));
+
+        ASSERT_OK(sd_event_add_io(e, &io, p[0], EPOLLIN, ratelimit_io_handler, &count));
+        ASSERT_OK(sd_event_source_set_ratelimit(io, 1 * USEC_PER_SEC, 1));
+        ASSERT_OK(sd_event_source_set_ratelimit_expire_callback(io, expire_drain_callback));
+
+        ASSERT_OK_EQ_ERRNO(write(p[1], "x", 1), 1);
+
+        /* The first dispatch opens the ratelimit window, the second one hits the burst limit. */
+        ASSERT_OK_POSITIVE(sd_event_run(e, 0));
+        ASSERT_OK_POSITIVE(sd_event_run(e, 0));
+        ASSERT_OK_POSITIVE(sd_event_source_is_ratelimited(io));
+
+        /* Arm the CLOCK_BOOTTIME timer for the end of the ratelimit window, and let it elapse. */
+        ASSERT_OK_ZERO(sd_event_run(e, 0));
+        ASSERT_OK(usleep_safe(1100 * USEC_PER_MSEC));
+
+        /* Now have an event source pending only in userspace, which never makes the epoll fd readable. */
+        ASSERT_OK(sd_event_add_defer(e, &defer, defer_post_handler, &dispatched));
+
+        /* sd_event_prepare() will see the pending defer source, and its sd_event_wait() call will run the
+         * ratelimit expiry callback. It must not report "nothing pending" afterwards, as otherwise callers
+         * like sd_event_run() would block indefinitely in epoll_wait(). */
+        ASSERT_OK_POSITIVE(sd_event_prepare(e));
+        ASSERT_EQ(expire_drain_count, 1U);
+        ASSERT_EQ(count, 1U);
+        ASSERT_OK_ZERO(sd_event_source_is_ratelimited(io));
+
+        /* No other callback is dispatched in the same iteration as the ratelimit expiry callback. */
+        ASSERT_OK_POSITIVE(sd_event_dispatch(e));
+        ASSERT_EQ(count, 1U);
+        ASSERT_FALSE(dispatched);
+
+        /* The IO event that hit the ratelimit stayed pending and is delivered first, then the defer source. */
+        ASSERT_OK_POSITIVE(sd_event_run(e, 0));
+        ASSERT_EQ(count, 2U);
+        ASSERT_FALSE(dispatched);
+
+        ASSERT_OK_POSITIVE(sd_event_run(e, 0));
+        ASSERT_TRUE(dispatched);
+        ASSERT_EQ(expire_drain_count, 1U);
 }
 
 DEFINE_TEST_MAIN(LOG_DEBUG);

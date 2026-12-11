@@ -16,7 +16,7 @@ bool ratelimit_below(RateLimit *r) {
         if (!ratelimit_configured(r))
                 return true;
 
-        ts = now(CLOCK_MONOTONIC);
+        ts = now(CLOCK_BOOTTIME);
 
         if (r->begin <= 0 ||
             usec_sub_unsigned(ts, r->begin) > r->interval) {
@@ -58,5 +58,5 @@ usec_t ratelimit_left(const RateLimit *rl) {
         if (rl->begin == 0)
                 return 0;
 
-        return usec_sub_unsigned(ratelimit_end(rl), now(CLOCK_MONOTONIC));
+        return usec_sub_unsigned(ratelimit_end(rl), now(CLOCK_BOOTTIME));
 }
