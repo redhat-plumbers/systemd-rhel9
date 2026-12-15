@@ -290,8 +290,6 @@ static int merge_hierarchy(
         assert(meta_path);
         assert(overlay_path);
 
-        mac_selinux_init();
-
         /* Resolve the path of the host's version of the hierarchy, i.e. what we want to use as lowest layer
          * in the overlayfs stack. */
         r = chase_symlinks(hierarchy, arg_root, CHASE_PREFIX_ROOT, &resolved_hierarchy, NULL);
@@ -650,6 +648,12 @@ static int merge_subprocess(Hashmap *images, const char *workspace) {
                         log_info("No extensions found.");
                 return 0;
         }
+
+        /* We label the new hierarchies below. If the label database can't be loaded in enforcing mode, fail
+         * now rather than merge with the wrong labels, and before we unmerge anything. */
+        r = mac_selinux_init();
+        if (r < 0)
+                return r;
 
         /* Order by version sort with strverscmp_improved() */
         typesafe_qsort(extensions, n_extensions, strverscmp_improvedp);
