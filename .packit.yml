@@ -24,7 +24,8 @@ actions:
 
   post-upstream-clone:
     # Use the CentOS Stream 10 specfile
-    - "git clone -b c10s https://gitlab.com/redhat/centos-stream/rpms/systemd.git .packit_rpm --depth=1"
+    # Pin this to the latest 10.2 version (systemd-257-23)
+    - "git clone https://gitlab.com/redhat/centos-stream/rpms/systemd.git .packit_rpm --depth=1 --revision=363d20f6ecd88da435cdaf31ce3f37449a04bd2e"
     # Drop the "sources" file so rebase-helper doesn't think we're a dist-git
     - "rm -fv .packit_rpm/sources"
     # Drop all patches, since they're already included in the tarball
