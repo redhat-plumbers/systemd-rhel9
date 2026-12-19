@@ -31,3 +31,14 @@ dmi:bvnLENOVO*
 # Microsoft Surface 1's chassis type
 dmi:bvnMicrosoft Corporation*:pvrSurface with Windows 8 Pro*
  ID_CHASSIS=tablet
+
+# Supermicro servers report "Super Server" as the system product name (DMI
+# type 1), which is not useful for identifying the machine. The real model
+# and version live on the base board (DMI type 2). Mark the system product
+# name/version as rubbish so udev falls back to board_name for ID_MODEL
+# (see rules.d/50-udev-default.rules.in), which hostnamectl then shows.
+# Backport of upstream systemd PR #44494 / commit 6cf6fdc0 for RHEL-302644.
+dmi:*:svnSupermicro:pnSuper Server:*
+dmi:*:svnSupermicro:pnSuperServer:*
+ ID_PRODUCT_NAME_IS_RUBBISH=1
+ ID_PRODUCT_VERSION_IS_RUBBISH=1
