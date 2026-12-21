@@ -481,6 +481,7 @@ foreach tuple : [['systemd-boot@0@.@1@', systemd_boot_objects, false, 'systemd-b
                            '-j', '.dynsym',
                            '-j', '.osrel',
                            '-j', '.rel*',
+                           '-j', '.rodata*',
                            '-j', '.sbat',
                            '-j', '.sdata',
                            '-j', '.sdmagic',
